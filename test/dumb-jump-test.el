@@ -2461,6 +2461,95 @@ Exercises the actual fallback path in dumb-jump-fetch-results."
   "Test that Cargo.toml is recognized as a project denoter."
   (should (member "Cargo.toml" dumb-jump-project-denoters)))
 
+;; Cargo workspace root detection tests
+
+(ert-deftest dumb-jump-cargo-toml-is-workspace-p-test ()
+  "Detect whether a Cargo.toml declares a [workspace] table."
+  (let ((ws-file (make-temp-file "dj-ws-cargo"))
+        (member-file (make-temp-file "dj-member-cargo"))
+        (ws-deps-file (make-temp-file "dj-wsdeps-cargo")))
+    (unwind-protect
+        (progn
+          (with-temp-file ws-file
+            (insert "[workspace]\nmembers = [\"crates/*\"]\n"))
+          (with-temp-file member-file
+            (insert "[package]\nname = \"foo\"\n"))
+          (with-temp-file ws-deps-file
+            (insert "[workspace.dependencies]\nserde = \"1\"\n"))
+          (should (dumb-jump--cargo-toml-is-workspace-p ws-file))
+          (should (dumb-jump--cargo-toml-is-workspace-p ws-deps-file))
+          (should-not (dumb-jump--cargo-toml-is-workspace-p member-file)))
+      (delete-file ws-file)
+      (delete-file member-file)
+      (delete-file ws-deps-file))))
+
+(ert-deftest dumb-jump-find-cargo-workspace-root-nested-member-test ()
+  "A file inside a member crate resolves to the enclosing workspace root."
+  (let* ((root (file-name-as-directory (make-temp-file "dj-ws" t)))
+         (member-dir (file-name-as-directory
+                      (expand-file-name "crates/foo" root))))
+    (unwind-protect
+        (progn
+          (make-directory member-dir t)
+          (with-temp-file (expand-file-name "Cargo.toml" root)
+            (insert "[workspace]\nmembers = [\"crates/*\"]\n"))
+          ;; member crate has its own Cargo.toml WITHOUT [workspace]
+          (with-temp-file (expand-file-name "Cargo.toml" member-dir)
+            (insert "[package]\nname = \"foo\"\n"))
+          (should (string= (directory-file-name
+                            (dumb-jump--find-cargo-workspace-root member-dir))
+                           (directory-file-name root))))
+      (delete-directory root t))))
+
+(ert-deftest dumb-jump-find-cargo-workspace-root-nested-workspace-test ()
+  "A nested independent workspace stops the search at itself."
+  (let* ((root (file-name-as-directory (make-temp-file "dj-ws" t)))
+         (nested (file-name-as-directory
+                  (expand-file-name "crates/app/src-tauri" root))))
+    (unwind-protect
+        (progn
+          (make-directory nested t)
+          (with-temp-file (expand-file-name "Cargo.toml" root)
+            (insert "[workspace]\nmembers = [\"crates/*\"]\n"))
+          (with-temp-file (expand-file-name "Cargo.toml" nested)
+            (insert "[workspace]\n# independent nested workspace\n"))
+          (should (string= (directory-file-name
+                            (dumb-jump--find-cargo-workspace-root nested))
+                           (directory-file-name nested))))
+      (delete-directory root t))))
+
+(ert-deftest dumb-jump-find-cargo-workspace-root-none-test ()
+  "Return nil when no ancestor Cargo.toml declares a workspace."
+  (let* ((root (file-name-as-directory (make-temp-file "dj-nows" t)))
+         (member-dir (file-name-as-directory
+                      (expand-file-name "foo" root))))
+    (unwind-protect
+        (progn
+          (make-directory member-dir t)
+          (with-temp-file (expand-file-name "Cargo.toml" member-dir)
+            (insert "[package]\nname = \"foo\"\n"))
+          (should (null (dumb-jump--find-cargo-workspace-root member-dir))))
+      (delete-directory root t))))
+
+(ert-deftest dumb-jump-get-project-root-prefers-workspace-test ()
+  "`dumb-jump-get-project-root' prefers the workspace root over a member crate."
+  (let* ((root (file-name-as-directory (make-temp-file "dj-ws" t)))
+         (member-dir (file-name-as-directory
+                      (expand-file-name "crates/foo" root)))
+         (src-file (expand-file-name "src/lib.rs" member-dir))
+         (dumb-jump-project nil))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "src" member-dir) t)
+          (with-temp-file (expand-file-name "Cargo.toml" root)
+            (insert "[workspace]\nmembers = [\"crates/*\"]\n"))
+          (with-temp-file (expand-file-name "Cargo.toml" member-dir)
+            (insert "[package]\nname = \"foo\"\n"))
+          (with-temp-file src-file (insert "fn main() {}\n"))
+          (should (string= (dumb-jump-get-project-root src-file)
+                           (directory-file-name root))))
+      (delete-directory root t))))
+
 ;; Extra search paths function tests
 
 (ert-deftest dumb-jump-extra-search-paths-included-test ()

@@ -2437,7 +2437,7 @@ If nil add also the language type of current src block."
     ;; structure fields
     (:language "rust" :type "variable"
            :supports ("ag" "grep" "rg" "git-grep")
-           :regex "struct\\s+[^\\n{]+[{][^}]*(\\s*JJJ\\s*:\\s*[^\\n},]+)[^}]*}"
+           :regex "\\bstruct\\s+[^\\n{]+[{][^}]*(\\s*JJJ\\s*:\\s*[^\\n},]+)[^}]*}"
            :tests ("struct Foo { abc: u32, test: Vec<String>, b: PathBuf }"
                    "struct Foo<T>{test:Vec<T>}"
                    "struct FooBar<'a> { test: Vec<String> }")
@@ -2447,7 +2447,7 @@ If nil add also the language type of current src block."
     ;; enum variants
     (:language "rust" :type "variable"
            :supports ("ag" "grep" "rg" "git-grep")
-           :regex "enum\\s+[^\\n{]+\\s*[{][^}]*\\bJJJ\\b[^}]*}"
+           :regex "\\benum\\s+[^\\n{]+\\s*[{][^}]*\\bJJJ\\b[^}]*}"
            :tests ("enum Foo { VariantA, test, VariantB(u32) }"
                    "enum Foo<T> { test(T) }"
                    "enum BadStyle{test}"
@@ -2468,14 +2468,15 @@ If nil add also the language type of current src block."
 
     (:language "rust" :type "type"
            :supports ("ag" "grep" "rg" "git-grep")
-           :regex "struct\\s+JJJ\\s*[{\\\(]?"
+           :regex "\\bstruct\\s+JJJ\\s*[{\\\(]?"
            :tests ("struct test(u32, u32)"
                    "struct test;"
-                   "struct test { abc: u32, def: Vec<String> }"))
+                   "struct test { abc: u32, def: Vec<String> }")
+           :not ("substruct test"))
 
     (:language "rust" :type "type"
            :supports ("ag" "grep" "rg" "git-grep")
-           :regex "trait\\s+JJJ\\s*[{]?"
+           :regex "\\btrait\\s+JJJ\\s*[{]?"
            :tests ("trait test;" "trait test { fn abc() -> u32; }"))
 
     (:language "rust" :type "type"
@@ -2486,7 +2487,7 @@ If nil add also the language type of current src block."
 
     (:language "rust" :type "type"
            :supports ("ag" "grep" "rg" "git-grep")
-           :regex "impl\\s+((\\w+::)*\\w+\\s+for\\s+)?(\\w+::)*JJJ\\s+[{]?"
+           :regex "\\bimpl\\s+((\\w+::)*\\w+\\s+for\\s+)?(\\w+::)*JJJ\\s+[{]?"
            :tests ("impl test {"
                    "impl abc::test {"
                    "impl std::io::Read for test {"
@@ -2494,7 +2495,7 @@ If nil add also the language type of current src block."
 
     (:language "rust" :type "type"
            :supports ("ag" "grep" "rg" "git-grep")
-           :regex "mod\\s+JJJ\\s*[{]?"
+           :regex "\\bmod\\s+JJJ\\s*[{]?"
            :tests ("mod test;" "pub mod test {"))
 
     ;; enum definitions
@@ -2510,6 +2511,25 @@ If nil add also the language type of current src block."
                    "pub(crate) enum test { Variant }")
            :not ("enum testing { A, B }"
                  "enum Foo { test, Bar }"))
+
+    ;; union definitions
+    (:language "rust" :type "type"
+           :supports ("ag" "grep" "rg" "git-grep")
+           :regex "\\bunion\\s+JJJ\\b\\s*[{]?"
+           :tests ("union test {"
+                   "pub union test {"
+                   "union test<T> {")
+           :not ("union testing {"))
+
+    ;; associated types (trait/impl declarations without an assignment)
+    (:language "rust" :type "type"
+           :supports ("ag" "grep" "rg" "git-grep")
+           :regex "\\btype\\s+JJJ\\s*(:[^;]+)?;"
+           :tests ("type test;"
+                   "type test: Clone;"
+                   "type test: Clone + Debug;")
+           :not ("type testing;"
+                 "type test = u32;"))
 
     ;;-- elixir
     (:language "elixir" :type "function"
@@ -3803,9 +3823,47 @@ available otherwise default to `completing-read'."
      (t (dumb-jump-to-selected results choices
                                (dumb-jump--select-choice choices "Jump to: "))))))
 
+(defun dumb-jump--cargo-toml-is-workspace-p (cargo-toml)
+  "Return non-nil when CARGO-TOML declares a `[workspace]' table.
+Reads the file contents and looks for a `[workspace]' section header."
+  (and (file-readable-p cargo-toml)
+       (with-temp-buffer
+         (insert-file-contents cargo-toml)
+         (goto-char (point-min))
+         ;; Match a `[workspace]' section header at the start of a line,
+         ;; allowing leading whitespace.  Avoids matching e.g.
+         ;; `[workspace.dependencies]'-only files? No: those still belong to a
+         ;; workspace, so a prefix match on `[workspace' is what we want.
+         (re-search-forward "^[[:space:]]*\\[workspace\\(\\]\\|\\.\\)" nil t))))
+
+(defun dumb-jump--find-cargo-workspace-root (dir)
+  "Return the Cargo workspace root at or above DIR, or nil.
+Walk upward from DIR looking for the nearest ancestor `Cargo.toml' that
+declares a `[workspace]' table.  This mirrors Cargo's own resolution so
+that files inside member crates resolve to the enclosing workspace root
+rather than to the member crate directory.  A nested independent
+workspace (its own `[workspace]') correctly stops the search at itself."
+  (let ((current (file-name-as-directory (expand-file-name dir)))
+        (result nil)
+        (keep-going t))
+    (while keep-going
+      (let ((cargo-toml (expand-file-name "Cargo.toml" current)))
+        (when (and (file-exists-p cargo-toml)
+                   (dumb-jump--cargo-toml-is-workspace-p cargo-toml))
+          (setq result current)
+          (setq keep-going nil)))
+      (when keep-going
+        (let ((parent (file-name-directory (directory-file-name current))))
+          (if (or (null parent) (string= parent current))
+              (setq keep-going nil)
+            (setq current parent)))))
+    result))
+
 (defun dumb-jump-get-project-root (filepath)
   "Return project root holding FILEPATH.
 Keep looking at the parent dir of FILEPATH until a denoter file/dir is found.
+For Rust/Cargo projects, prefer the enclosing workspace root (the nearest
+ancestor `Cargo.toml' declaring `[workspace]') so cross-crate jumps work.
 Fall back to `project.el' when available and no denoter is found.
 Return a directory name without the trailing slash."
   (let* ((path (expand-file-name filepath))
@@ -3827,6 +3885,11 @@ Return a directory name without the trailing slash."
     (directory-file-name
      (expand-file-name
       (or dumb-jump-project
+          ;; When the file lives inside a Cargo workspace, prefer the
+          ;; workspace root over any nearer member `Cargo.toml'.  This must be
+          ;; checked before `locate-dominating-file' since member crates each
+          ;; have their own `Cargo.toml' denoter.
+          (and dir (dumb-jump--find-cargo-workspace-root dir))
           (locate-dominating-file path #'dumb-jump-get-config)
           project-el-root
           dumb-jump-default-project)))))
@@ -4422,6 +4485,7 @@ Please install ag or rg, or add a .dumbjump file to '%s' with path exclusions"
     (:comment "--" :language "haskell")
     (:comment "--" :language "lua")
     (:comment "//" :language "rust")
+    (:comment "/*" :language "rust")
     (:comment "#"  :language "julia")
     (:comment "//" :language "objc")
     (:comment "//" :language "csharp")
